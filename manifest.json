@@ -1,0 +1,20 @@
+{
+  "name": "Sổ Chi Tiêu — Quản lý Tài chính Cá nhân",
+  "short_name": "Sổ Chi Tiêu",
+  "description": "Ứng dụng quản lý chi tiêu và ghi sổ kép cá nhân đồng bộ thời gian thực qua Supabase",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0f172a",
+  "theme_color": "#10b981",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
