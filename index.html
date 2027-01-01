@@ -340,6 +340,7 @@
       debts: [],
       budgets: [],
       recurringRules: [],
+      dailySpendingLimit: 0,
       filters: { period: 'month', walletId: '', categoryId: '', type: '', tag: '', search: '' },
       debtFilter: { direction: 'all', status: 'all' },
       charts: { donut: null, bar: null },
@@ -534,6 +535,7 @@
           debts: state.debts,
           budgets: state.budgets,
           recurringRules: state.recurringRules,
+          dailySpendingLimit: state.dailySpendingLimit,
           savedAt: new Date().toISOString()
         }));
       } catch (_) {}
@@ -551,6 +553,7 @@
         state.debts = parsed.debts || [];
         state.budgets = parsed.budgets || [];
         state.recurringRules = parsed.recurringRules || [];
+        state.dailySpendingLimit = Number(parsed.dailySpendingLimit) || 0;
         return true;
       } catch (_) { return false; }
     }
@@ -708,13 +711,14 @@
     async function refreshAll(showToast = false) {
       if (!state.user) return;
       try {
-        const [wRes, cRes, tRes, dRes, bRes, rRes] = await Promise.all([
+        const [wRes, cRes, tRes, dRes, bRes, rRes, sRes] = await Promise.all([
           runQuery(() => sb.from('wallets').select('*').order('created_at', { ascending: true })),
           runQuery(() => sb.from('categories').select('*').order('sort_order', { ascending: true }).order('name', { ascending: true })),
           runQuery(() => sb.from('transactions').select('*').order('occurred_at', { ascending: false }).limit(2000)),
           runQuery(() => sb.from('debts').select('*').order('created_at', { ascending: false })),
           runQuery(() => sb.from('budgets').select('*').order('month', { ascending: false })),
-          runQuery(() => sb.from('recurring_rules').select('*').order('next_run_date', { ascending: true }))
+          runQuery(() => sb.from('recurring_rules').select('*').order('next_run_date', { ascending: true })),
+          runQuery(() => sb.from('user_settings').select('daily_spending_limit').maybeSingle())
         ]);
         state.wallets = wRes.data || [];
         state.categories = cRes.data || [];
@@ -722,6 +726,7 @@
         state.debts = dRes.data || [];
         state.budgets = bRes.data || [];
         state.recurringRules = rRes.data || [];
+        state.dailySpendingLimit = Number(sRes?.data?.daily_spending_limit) || 0;
         saveCache();
         renderCurrentTab();
         if (showToast) toast('Đã đồng bộ dữ liệu mới nhất', 'success');
@@ -747,6 +752,7 @@
         .on('postgres_changes', { event: '*', schema: 'public', table: 'wallets', filter: `user_id=eq.${uid}` }, scheduleRefresh)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'debts', filter: `user_id=eq.${uid}` }, scheduleRefresh)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'budgets', filter: `user_id=eq.${uid}` }, scheduleRefresh)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'user_settings', filter: `user_id=eq.${uid}` }, scheduleRefresh)
         .subscribe();
     }
 
@@ -946,11 +952,154 @@
       return { totalAssets, totalLiabilities, netWorth, totalReceivable, totalPayable, incCur, expCur, cashflow: incCur - expCur, incPrev, expPrev, incPct, expPct };
     }
 
+    // ==================== DAILY SPENDING LIMIT ====================
+    function getDailyExpenseTotal(dateKey) {
+      let total = 0;
+      for (const t of state.transactions) {
+        if (t.type === 'expense' && getDateKey(t.occurred_at) === dateKey) {
+          total += Number(t.amount) || 0;
+        }
+      }
+      return total;
+    }
+
+    function getDailyLimitStatus(spent, limit = state.dailySpendingLimit) {
+      const lim = Number(limit) || 0;
+      if (lim <= 0) return { enabled: false };
+      const sp = Math.max(0, Number(spent) || 0);
+      const pct = (sp / lim) * 100;
+      if (sp > lim) {
+        const over = sp - lim;
+        return {
+          enabled: true,
+          level: 'over',
+          pct,
+          spent: sp,
+          limit: lim,
+          over,
+          icon: 'alert-octagon',
+          label: 'Vượt hạn mức',
+          message: `Vượt ${fmtVND(over)}`,
+          barCls: 'bg-rose-500',
+          textCls: 'text-rose-600 dark:text-rose-400',
+          badgeCls: 'bg-rose-100 dark:bg-rose-950/80 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800/70',
+          dotCls: 'bg-rose-500',
+          cellCls: 'border-rose-300 dark:border-rose-800/80 bg-rose-50/75 dark:bg-rose-950/35 hover:border-rose-400'
+        };
+      }
+      if (sp >= 0.8 * lim) {
+        const remain = Math.max(0, lim - sp);
+        return {
+          enabled: true,
+          level: 'warn',
+          pct,
+          spent: sp,
+          limit: lim,
+          remain,
+          icon: 'alert-triangle',
+          label: sp === lim ? 'Chạm hạn mức' : 'Sắp chạm hạn mức',
+          message: sp === lim ? 'Đã chạm hạn mức ngày (100%)' : `Sắp hết hạn mức — còn ${fmtVND(remain)}`,
+          barCls: 'bg-amber-500',
+          textCls: 'text-amber-600 dark:text-amber-400',
+          badgeCls: 'bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/70',
+          dotCls: 'bg-amber-500',
+          cellCls: 'border-amber-300 dark:border-amber-800/80 bg-amber-50/75 dark:bg-amber-950/35 hover:border-amber-400'
+        };
+      }
+      const remain = lim - sp;
+      return {
+        enabled: true,
+        level: 'safe',
+        pct,
+        spent: sp,
+        limit: lim,
+        remain,
+        icon: 'check-circle-2',
+        label: 'An toàn',
+        message: `Còn lại ${fmtVND(remain)}`,
+        barCls: 'bg-emerald-500',
+        textCls: 'text-emerald-600 dark:text-emerald-400',
+        badgeCls: 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70',
+        dotCls: 'bg-emerald-500',
+        cellCls: 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/60 dark:bg-emerald-950/25 hover:border-emerald-400'
+      };
+    }
+
+    function renderDailyLimitBadge(spent) {
+      const st = getDailyLimitStatus(spent);
+      if (!st.enabled) return '';
+      return `
+        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-semibold tabular-nums ${st.badgeCls}">
+          <i data-lucide="${st.icon}" class="w-3 h-3 shrink-0"></i>
+          <span>${Math.round(st.pct)}% • ${st.message}</span>
+        </span>
+      `;
+    }
+
+    function openDailyLimitModal() {
+      const cur = state.dailySpendingLimit > 0 ? formatInputNumber(state.dailySpendingLimit) : '';
+      openModal('Hạn mức chi tiêu mỗi ngày', `
+        <form onsubmit="window.app.handleDailyLimitForm(event)" class="space-y-4">
+          <p class="text-xs text-slate-500 dark:text-slate-400">
+            Chỉ tính tổng <strong>Chi tiêu thực tế (Expense)</strong> trong ngày (không tính chuyển khoản nội bộ, thu nhập hay vay/nợ). Đặt <strong>0</strong> để tắt cảnh báo.
+          </p>
+          <div>
+            <label class="block text-xs font-semibold mb-1.5">Hạn mức mỗi ngày (VNĐ)</label>
+            <div class="flex gap-2">
+              <input id="modal-daily-limit-input" name="daily_limit" type="text" inputmode="numeric" value="${cur}" placeholder="VD: 150,000"
+                oninput="this.value = window.app.formatMoneyInput(this.value)"
+                class="flex-1 px-4 py-3 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xl font-extrabold tabular-nums focus:outline-none focus:ring-2 focus:ring-brand-500" />
+              <button type="button" onclick="const el=document.getElementById('modal-daily-limit-input'); const v=window.app.parseMoneyInput(el.value); el.value=v>0?(v*1000).toLocaleString('en-US'):'100,000';"
+                class="px-3.5 rounded-2xl bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 font-extrabold text-xs tabular-nums">000</button>
+            </div>
+            <div class="flex flex-wrap gap-1.5 mt-2.5">
+              ${[100000, 150000, 200000, 300000, 500000].map((v) => `
+                <button type="button" onclick="document.getElementById('modal-daily-limit-input').value='${v.toLocaleString('en-US')}'"
+                  class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold tabular-nums">${fmtShortVND(v)}</button>
+              `).join('')}
+            </div>
+          </div>
+          <div class="flex items-center justify-between pt-2 gap-3">
+            ${state.dailySpendingLimit > 0 ? `<button type="button" onclick="window.app.saveDailyLimit(0, true)" class="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-semibold">Tắt hạn mức</button>` : '<div></div>'}
+            <button type="submit" class="px-6 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold">Lưu hạn mức ngày</button>
+          </div>
+        </form>
+      `);
+    }
+
+    async function handleDailyLimitForm(e) {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const val = parseAmount(fd.get('daily_limit'));
+      await saveDailyLimit(val, true);
+    }
+
+    async function saveDailyLimit(amount, fromModal = false) {
+      if (!state.user) return;
+      const val = Math.max(0, Math.round(Number(amount) || 0));
+      try {
+        await runQuery(() => sb.from('user_settings').upsert({
+          user_id: state.user.id,
+          daily_spending_limit: val
+        }, { onConflict: 'user_id' }));
+        state.dailySpendingLimit = val;
+        saveCache();
+        if (fromModal) closeModal();
+        toast(val > 0 ? `Đã lưu hạn mức chi tiêu ngày: ${fmtVND(val)}` : 'Đã tắt hạn mức chi tiêu ngày', 'success');
+        renderCurrentTab();
+      } catch (err) {
+        toast('Lỗi lưu hạn mức ngày: ' + (err.message || err), 'error');
+      }
+    }
+
     // ==================== 1. DASHBOARD ====================
     function renderDashboard() {
       const s = computeSummary(state.selectedMonth);
       const activeWallets = state.wallets.filter((w) => !w.is_archived);
       const recentTx = state.transactions.slice(0, 6);
+      const todayKey = getDateKey(new Date());
+      const todayExp = getDailyExpenseTotal(todayKey);
+      const dailySt = getDailyLimitStatus(todayExp);
 
       const pctBadge = (pct, invertGood = false) => {
         if (Math.abs(pct) < 0.1) return `<span class="text-[11px] text-slate-400">0% so với tháng trước</span>`;
@@ -1021,6 +1170,49 @@
               <div class="mt-2 text-[11px] text-slate-400">Không tính chuyển khoản nội bộ</div>
             </div>
           </div>
+
+          <!-- Daily Spending Limit Card -->
+          ${dailySt.enabled ? `
+          <div id="dashboard-daily-limit-card" data-level="${dailySt.level}" class="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2.5">
+                <div class="w-9 h-9 rounded-xl flex items-center justify-center border ${dailySt.badgeCls}">
+                  <i data-lucide="${dailySt.icon}" class="w-4 h-4"></i>
+                </div>
+                <div>
+                  <div class="text-sm font-bold flex items-center gap-2">
+                    <span>Chi tiêu hôm nay / Hạn mức ngày</span>
+                    <span class="px-2 py-0.5 rounded-full border text-[11px] font-bold tabular-nums ${dailySt.badgeCls}">${dailySt.pct.toFixed(0)}%</span>
+                  </div>
+                  <div class="text-xs font-semibold mt-0.5 ${dailySt.textCls}">${dailySt.message}</div>
+                </div>
+              </div>
+              <button type="button" onclick="window.app.openDailyLimitModal()" class="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold flex items-center gap-1.5">
+                <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i> Đổi hạn mức
+              </button>
+            </div>
+            <div class="w-full h-3 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+              <div class="h-full rounded-full transition-all duration-300 ${dailySt.barCls}" style="width:${Math.min(100, dailySt.pct)}%"></div>
+            </div>
+            <div class="flex items-center justify-between text-xs tabular-nums text-slate-500 dark:text-slate-400">
+              <span>Đã chi hôm nay: <strong class="text-slate-900 dark:text-white">${fmtVND(todayExp)}</strong></span>
+              <span>Hạn mức ngày: <strong class="text-slate-900 dark:text-white">${fmtVND(dailySt.limit)}</strong></span>
+            </div>
+          </div>
+          ` : `
+          <div id="dashboard-daily-limit-card" data-level="unset" class="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center">
+                <i data-lucide="gauge" class="w-4 h-4"></i>
+              </div>
+              <div>
+                <div class="text-sm font-bold">Hạn mức chi tiêu theo ngày</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400">Hôm nay đã chi <strong class="tabular-nums text-slate-700 dark:text-slate-200">${fmtVND(todayExp)}</strong> • Chưa thiết lập hạn mức cảnh báo</div>
+              </div>
+            </div>
+            <button type="button" onclick="window.app.openDailyLimitModal()" class="px-3.5 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold">Đặt hạn mức ngày</button>
+          </div>
+          `}
 
           <!-- Charts Row -->
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -1316,10 +1508,15 @@
           bodyHtml = [...groups.entries()].map(([dk, items]) => {
             const dInc = items.filter((i) => i.type === 'income').reduce((a, b) => a + Number(b.amount), 0);
             const dExp = items.filter((i) => i.type === 'expense').reduce((a, b) => a + Number(b.amount), 0);
+            const dayExpTotal = getDailyExpenseTotal(dk);
+            const dayLimitBadge = (state.dailySpendingLimit > 0 && (dayExpTotal > 0 || dk === getDateKey(new Date()))) ? renderDailyLimitBadge(dayExpTotal) : '';
             return `
               <div class="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
                 <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 mb-2 border-b border-slate-100 dark:border-slate-800">
-                  <span class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">${fmtDateVN(dk)}</span>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">${fmtDateVN(dk)}</span>
+                    ${dayLimitBadge}
+                  </div>
                   <div class="flex items-center gap-3 text-xs font-semibold tabular-nums">
                     ${dInc > 0 ? `<span class="text-emerald-600 dark:text-emerald-400">+${fmtVND(dInc)}</span>` : ''}
                     ${dExp > 0 ? `<span class="text-rose-600 dark:text-rose-400">-${fmtVND(dExp)}</span>` : ''}
@@ -1434,28 +1631,44 @@
         const st = dayStats[dk];
         const isSelected = state.selectedCalendarDay === dk;
         const isToday = dk === todayKey;
+        const dLimitSt = (state.dailySpendingLimit > 0 && st?.exp > 0) ? getDailyLimitStatus(st.exp) : null;
+        const cellStateCls = isSelected
+          ? 'border-brand-500 bg-brand-50/70 dark:bg-brand-950/40 ring-2 ring-brand-500/30'
+          : dLimitSt
+          ? dLimitSt.cellCls
+          : isToday
+          ? 'border-brand-400/70 bg-white dark:bg-slate-900'
+          : 'border-slate-200/70 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700';
         cells += `
-          <button type="button" onclick="window.app.selectCalendarDay('${dk}')"
-            class="min-h-[68px] sm:min-h-[82px] p-1.5 rounded-xl border text-left flex flex-col justify-between transition-all ${
-              isSelected
-                ? 'border-brand-500 bg-brand-50/70 dark:bg-brand-950/40 ring-2 ring-brand-500/30'
-                : isToday
-                ? 'border-brand-400/70 bg-white dark:bg-slate-900'
-                : 'border-slate-200/70 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
-            }">
-            <span class="text-xs font-bold tabular-nums ${isToday ? 'text-brand-600 dark:text-brand-400' : ''}">${d}</span>
+          <button type="button" data-cal-day="${dk}" data-limit-level="${dLimitSt?.level || ''}" onclick="window.app.selectCalendarDay('${dk}')"
+            class="min-h-[68px] sm:min-h-[82px] p-1.5 rounded-xl border text-left flex flex-col justify-between transition-all ${cellStateCls}">
+            <div class="flex items-center justify-between w-full">
+              <span class="text-xs font-bold tabular-nums ${isToday ? 'text-brand-600 dark:text-brand-400' : ''}">${d}</span>
+              ${dLimitSt ? `<span class="w-2 h-2 rounded-full ${dLimitSt.dotCls}" title="${esc(dLimitSt.label)}: ${esc(dLimitSt.message)}"></span>` : ''}
+            </div>
             <div class="space-y-0.5 tabular-nums leading-tight">
               ${st?.inc > 0 ? `<div class="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 truncate">+${fmtShortVND(st.inc)}</div>` : ''}
-              ${st?.exp > 0 ? `<div class="text-[10px] font-semibold text-rose-600 dark:text-rose-400 truncate">-${fmtShortVND(st.exp)}</div>` : ''}
+              ${st?.exp > 0 ? `<div class="text-[10px] font-semibold ${dLimitSt ? dLimitSt.textCls : 'text-rose-600 dark:text-rose-400'} truncate">-${fmtShortVND(st.exp)}</div>` : ''}
             </div>
           </button>
         `;
       }
 
       const selItems = state.selectedCalendarDay ? (dayStats[state.selectedCalendarDay]?.items || []) : null;
+      const selExp = state.selectedCalendarDay ? (dayStats[state.selectedCalendarDay]?.exp || 0) : 0;
 
       return `
         <div class="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
+          ${state.dailySpendingLimit > 0 ? `
+          <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100 dark:border-slate-800 text-[11px]">
+            <span class="font-semibold text-slate-500 dark:text-slate-400">Hạn mức ngày: <strong class="tabular-nums text-slate-900 dark:text-white">${fmtVND(state.dailySpendingLimit)}</strong></span>
+            <div class="flex flex-wrap items-center gap-3">
+              <span class="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium"><span class="w-2 h-2 rounded-full bg-emerald-500"></span> &lt;80% An toàn</span>
+              <span class="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium"><span class="w-2 h-2 rounded-full bg-amber-500"></span> 80–100% Sắp chạm</span>
+              <span class="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-medium"><span class="w-2 h-2 rounded-full bg-rose-500"></span> &gt;100% Vượt mức</span>
+            </div>
+          </div>
+          ` : ''}
           <div class="grid grid-cols-7 gap-1.5 text-center text-[11px] font-bold text-slate-400 uppercase mb-2">
             <div>T2</div><div>T3</div><div>T4</div><div>T5</div><div>T6</div><div>T7</div><div class="text-rose-500">CN</div>
           </div>
@@ -1463,8 +1676,11 @@
         </div>
         ${state.selectedCalendarDay ? `
           <div class="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
-            <div class="flex items-center justify-between mb-3">
-              <h3 class="text-sm font-bold">${fmtDateVN(state.selectedCalendarDay)}</h3>
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="text-sm font-bold">${fmtDateVN(state.selectedCalendarDay)}</h3>
+                ${state.dailySpendingLimit > 0 ? renderDailyLimitBadge(selExp) : ''}
+              </div>
               <button type="button" onclick="window.app.openTxModal(null, { date: '${state.selectedCalendarDay}' })" class="text-xs font-semibold text-brand-600 dark:text-brand-400 hover:underline">+ Thêm ngày này</button>
             </div>
             ${selItems.length ? `<div class="divide-y divide-slate-100 dark:divide-slate-800">${selItems.map((t) => renderTxRow(t)).join('')}</div>`
@@ -2044,6 +2260,31 @@
             </div>
           </div>
 
+          <!-- Daily Spending Limit Setting -->
+          <div class="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div class="flex items-center justify-between gap-2">
+              <h2 class="font-bold text-sm uppercase tracking-wide text-slate-400">Hạn mức chi tiêu mỗi ngày (VNĐ)</h2>
+              ${state.dailySpendingLimit > 0 ? `<span class="text-xs font-bold tabular-nums text-brand-600 dark:text-brand-400">${fmtVND(state.dailySpendingLimit)} / ngày</span>` : `<span class="text-xs text-slate-400">Chưa bật</span>`}
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400">
+              Đồng bộ qua Supabase giữa điện thoại và máy tính. Cảnh báo 3 mức: <span class="text-emerald-600 dark:text-emerald-400 font-semibold">Xanh (&lt;80%)</span> • <span class="text-amber-600 dark:text-amber-400 font-semibold">Vàng (80–100%)</span> • <span class="text-rose-600 dark:text-rose-400 font-semibold">Đỏ (&gt;100%)</span>.
+            </p>
+            <form onsubmit="window.app.handleDailyLimitForm(event)" class="flex flex-wrap items-center gap-2.5">
+              <input id="settings-daily-limit-input" name="daily_limit" type="text" inputmode="numeric"
+                value="${state.dailySpendingLimit > 0 ? formatInputNumber(state.dailySpendingLimit) : ''}" placeholder="VD: 150,000"
+                oninput="this.value = window.app.formatMoneyInput(this.value)"
+                class="flex-1 min-w-[180px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-bold tabular-nums focus:outline-none focus:ring-2 focus:ring-brand-500" />
+              <button type="submit" class="px-4 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold">Lưu hạn mức</button>
+              ${state.dailySpendingLimit > 0 ? `<button type="button" onclick="window.app.saveDailyLimit(0)" class="px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold">Tắt (0 đ)</button>` : ''}
+            </form>
+            <div class="flex flex-wrap gap-1.5">
+              ${[100000, 150000, 200000, 300000, 500000].map((v) => `
+                <button type="button" onclick="document.getElementById('settings-daily-limit-input').value='${v.toLocaleString('en-US')}'"
+                  class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold tabular-nums">${fmtVND(v)}</button>
+              `).join('')}
+            </div>
+          </div>
+
           <!-- Backup & Export/Import -->
           <div class="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
             <h2 class="font-bold text-sm uppercase tracking-wide text-slate-400">Sao lưu & Khôi phục sổ sách</h2>
@@ -2175,7 +2416,8 @@
         debts: state.debts,
         transactions: state.transactions,
         budgets: state.budgets,
-        recurring_rules: state.recurringRules
+        recurring_rules: state.recurringRules,
+        daily_spending_limit: state.dailySpendingLimit
       };
       downloadBlob(JSON.stringify(payload, null, 2), `so-chi-tieu-backup-${getDateKey(new Date())}.json`, 'application/json');
       toast('Đã tải xuống file sao lưu JSON!', 'success');
@@ -2257,6 +2499,9 @@
             note: t.note || '', tags: Array.isArray(t.tags) ? t.tags : []
           }));
           count++;
+        }
+        if (typeof data.daily_spending_limit === 'number' && data.daily_spending_limit >= 0) {
+          await saveDailyLimit(data.daily_spending_limit, false);
         }
         toast(`Đã nhập thành công ${count} giao dịch!`, 'success');
         await refreshAll(false);
@@ -2644,13 +2889,14 @@
       openWalletModal, saveWallet, deleteWallet,
       setDebtFilter, deleteDebt,
       openBudgetModal, saveBudget, deleteBudget,
+      openDailyLimitModal, handleDailyLimitForm, saveDailyLimit,
       openRecurringModal, saveRecurring, toggleRecurring, deleteRecurring, runDueRecurring,
       openCategoryModal, saveCategory, deleteCategory,
       exportJSON, exportCSV, importJSON,
       openTxModal, setTxGroup, onDebtSubtypeChange, toggleSplitMode, updateSplitItem, addSplitItem, removeSplitItem,
       appendTripleZero, addQuickAmount, saveTx, deleteTx,
       openPinOverlay, closePinOverlay, lockNow, pinInput, pinBackspace, pinClear, disablePin,
-      closeModal, refreshAll, formatMoneyInput: formatInputNumber
+      closeModal, refreshAll, formatMoneyInput: formatInputNumber, parseMoneyInput: parseAmount
     };
 
     async function init() {
